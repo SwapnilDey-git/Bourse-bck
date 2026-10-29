@@ -11,8 +11,8 @@ import pg from "pg";
 import { config } from "./config";
 import {
   nextAttemptDelay, INGEST_FILLS_SQL, TRIM_RAW_FILLS_SQL, RECOMPUTE_METRICS_SQL, PRUNE_DAILY_SQL, PRUNE_RAW_SQL,
-  UPSERT_WALLETS_SQL, CLAIM_SYNC_BATCH_SQL, RECORD_SYNC_FAILURE_SQL,
-  type IngestDb, type IngestBatch, type SyncTarget,
+  PRUNE_TRADE_SQL, PRUNE_FLOW_SQL, PRUNE_PNL_HOURLY_SQL, UPSERT_WALLETS_SQL, CLAIM_SYNC_BATCH_SQL,
+  RECORD_SYNC_FAILURE_SQL, type IngestDb, type IngestBatch, type SyncTarget, type SmartRule, type RetainCutoffs,
 } from "./core";
 
 export const pool = new pg.Pool({
@@ -52,6 +52,8 @@ async function claimSyncBatch(limit: number, leaseMs: number): Promise<SyncTarge
 async function ingestFills(b: IngestBatch): Promise<number> {
   const res = await pool.query<{ counted: number }>(INGEST_FILLS_SQL, [
     JSON.stringify(b.tail), b.boundaryTids, JSON.stringify(b.daily), b.address, b.watermark,
+    JSON.stringify(b.trades), JSON.stringify(b.flow), JSON.stringify(b.pnlHours), JSON.stringify(b.boundaryLegs),
+    b.tradeMinNotional,
   ]);
   await pool.query(TRIM_RAW_FILLS_SQL, [b.address, b.keepRaw]);
   return res.rows[0]?.counted ?? 0;
@@ -86,8 +88,8 @@ async function recordSyncFailure(address: string, message: string): Promise<void
 
 // ── derive (metrics) ─────────────────────────────────────────────────────────
 // Every wallet in the window, recomputed in one statement over fill_daily.
-async function recomputeMetrics(windowDays: number): Promise<number> {
-  const res = await pool.query(RECOMPUTE_METRICS_SQL, [windowDays]);
+async function recomputeMetrics(windowDays: number, smart: SmartRule): Promise<number> {
+  const res = await pool.query(RECOMPUTE_METRICS_SQL, [windowDays, smart.minPnl, smart.minWinRate, smart.maxFillsPerDay]);
   return res.rowCount ?? 0;
 }
 
@@ -106,19 +108,28 @@ async function refreshFreshFlags(maxAgeDays: number): Promise<number> {
 }
 
 // ── retain (Neon storage) ─────────────────────────────────────────────────
-// fill_daily in one DELETE; raw rows batched for the same reason as
-// worker-cf/src/db.ts's version — work down PRUNE_BATCHES chunks per tick.
+// fill_daily and the flow table in one DELETE each; the per-row tables
+// batched for the same reason as worker-cf/src/db.ts's version — work down
+// PRUNE_BATCHES chunks per tick.
 const PRUNE_BATCH_SIZE = 5_000;
 const PRUNE_BATCHES = 20;
-async function pruneOldFills(beforeMs: number): Promise<number> {
-  const daily = await pool.query(PRUNE_DAILY_SQL, [beforeMs]);
-  let total = daily.rowCount ?? 0;
+async function pruneBatched(text: string, beforeMs: number): Promise<number> {
+  let total = 0;
   for (let i = 0; i < PRUNE_BATCHES; i++) {
-    const res = await pool.query(PRUNE_RAW_SQL, [beforeMs, PRUNE_BATCH_SIZE]);
+    const res = await pool.query(text, [beforeMs, PRUNE_BATCH_SIZE]);
     const n = res.rowCount ?? 0;
     total += n;
     if (n < PRUNE_BATCH_SIZE) break;
   }
+  return total;
+}
+async function pruneOld(c: RetainCutoffs): Promise<number> {
+  let total = 0;
+  if (c.dailyBeforeMs != null) total += (await pool.query(PRUNE_DAILY_SQL, [c.dailyBeforeMs])).rowCount ?? 0;
+  total += (await pool.query(PRUNE_FLOW_SQL, [c.flowBeforeMs])).rowCount ?? 0;
+  total += await pruneBatched(PRUNE_RAW_SQL, c.rawBeforeMs);
+  total += await pruneBatched(PRUNE_TRADE_SQL, c.tradeBeforeMs);
+  total += await pruneBatched(PRUNE_PNL_HOURLY_SQL, c.pnlHourlyBeforeMs);
   return total;
 }
 
@@ -130,5 +141,5 @@ export const db: IngestDb = {
   recordSyncFailure,
   recomputeMetrics,
   refreshFreshFlags,
-  pruneOldFills,
+  pruneOld,
 };

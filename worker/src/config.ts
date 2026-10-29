@@ -56,10 +56,31 @@ export const config = {
   // Fresh-flag — re-evaluate the <30d "fresh" set.
   freshIntervalMs: num("FRESH_INTERVAL_MS", 5 * 60_000),
 
-  // Retain — prune fill_daily days and raw `fill` rows older than this. The
-  // 60-day metrics window, plus the one partial UTC day its whole-day window
-  // can reach back into.
-  retentionDays: num("FILL_RETENTION_DAYS", 61),
+  // Retain — per-table retention in days (0 = keep forever). Raw `fill` keeps
+  // the old FILL_RETENTION_DAYS name as a fallback. fill_daily is kept forever
+  // since 2026-10-12: wallet P&L / win rate and the P&L chart use all history
+  // (brief item 1), and the dropped days can't be fetched again from
+  // Hyperliquid, which only serves a wallet's newest 10k fills.
+  rawRetentionDays: num("RAW_RETENTION_DAYS", num("FILL_RETENTION_DAYS", 61)),
+  dailyRetentionDays: num("DAILY_RETENTION_DAYS", 0),
+  tradeRetentionDays: num("TRADE_RETENTION_DAYS", 31),
+  flowRetentionDays: num("FLOW_RETENTION_DAYS", 35),
+  pnlHourlyRetentionDays: num("PNL_HOURLY_RETENTION_DAYS", 8),
+
+  // Orders smaller than this aren't kept in `trade` (every signal view starts
+  // at $10k). Long/short flow and hourly P&L still count every fill.
+  tradeMinNotional: num("TRADE_MIN_NOTIONAL", 10_000),
+
+  // Metrics window in days; 0 = all history in fill_daily (brief item 1).
+  metricsWindowDays: num("METRICS_WINDOW_DAYS", 0),
+  // Smart-wallet rule (brief item 1). maxFillsPerDay leaves out market makers:
+  // 2026-10-12, the median qualifying wallet averaged 16 fills/active day and
+  // the top 10% averaged 495+, up to thousands.
+  smart: {
+    minPnl: num("SMART_MIN_PNL", 10_000),
+    minWinRate: num("SMART_MIN_WINRATE", 0.4),
+    maxFillsPerDay: num("SMART_MAX_FILLS_PER_DAY", 500),
+  },
   retainIntervalMs: num("RETAIN_INTERVAL_MS", 86_400_000), // DAY_MS — declared below, after this object
 
   // How far back a never-indexed wallet's first sync reaches. Forward-only
@@ -72,6 +93,30 @@ export const config = {
   // this as a headless background worker with no HTTP port, so this stays
   // opt-in rather than changing the default deploy shape.
   healthPort: process.env.HEALTH_PORT ? num("HEALTH_PORT", 0) : undefined,
+
+  // Rewards (loops/rewards.ts, migration 0008). Off unless REWARDS_ENABLED=1 —
+  // the tables have to exist first. The executor defaults to 'dryrun', which
+  // prices payouts at Hyperliquid's HOOD mark and sends nothing.
+  rewards: {
+    enabled: process.env.REWARDS_ENABLED === "1",
+    executor: process.env.REWARDS_EXECUTOR ?? "dryrun",
+    intervalMs: num("REWARDS_INTERVAL_MS", 60_000),
+    // A trader's share is paid out once it reaches this (brief: $5).
+    hoodThresholdUsd: num("HOOD_THRESHOLD_USD", 5),
+    // One swap buys HOOD for every queued payout, once the queue is worth
+    // the gas or its oldest payout has waited this long.
+    minBatchUsd: num("REWARDS_MIN_BATCH_USD", 50),
+    maxWaitMs: num("REWARDS_MAX_WAIT_MS", 86_400_000),
+    feeSyncMaxPages: num("REWARDS_FEE_SYNC_MAX_PAGES", 5),
+    // The robinhood_chain executor (rewards/executor.ts): pays HOOD from a
+    // pre-loaded rewards wallet on Robinhood Chain.
+    chain: {
+      wallet: (/^0x[0-9a-fA-F]{40}$/.test(process.env.REWARDS_WALLET_ADDRESS?.trim() ?? "") ? process.env.REWARDS_WALLET_ADDRESS!.trim() : null) as `0x${string}` | null,
+      hoodToken: (process.env.HOOD_TOKEN?.trim() || "0x43cac729218c62210d71d66b7f0ec93990d8d8cc") as `0x${string}`, // Ondo HOODon
+      rpcUrl: process.env.ROBINHOOD_RPC_URL?.trim() || "https://rpc.mainnet.chain.robinhood.com",
+      turnkeyOrgId: process.env.TURNKEY_ORGANIZATION_ID?.trim() || "49863520-67a0-430a-bf32-b1bff1e076d0", // same parent org as bourse-app
+    },
+  },
 };
 
 export const DAY_MS = 86_400_000;

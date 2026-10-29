@@ -68,6 +68,23 @@ Every knob is an env var read in `src/config.ts` — `SYNC_INTERVAL_MS`, `SYNC_B
 `SYNC_CONCURRENCY`, `SYNC_LEASE_MS`, `DERIVE_INTERVAL_MS`, `DERIVE_CONCURRENCY`, `BACKFILL_DAYS`,
 `HEALTH_PORT`, etc. Defaults are conservative and budget-safe.
 
+## Rewards loop (off by default)
+
+`loops/rewards.ts` turns Bourse trading fees into HOOD for traders (migration 0008). Every
+tick it pulls new fills for each `trading_wallet` from Hyperliquid, records the builder-fee ones
+in `trade_fee` (once per fill, by tid), credits 40% to the trader's `hood_reward`, queues a
+payout once that reaches `HOOD_THRESHOLD_USD` ($5), and buys HOOD for the whole queue in one
+swap once it reaches `REWARDS_MIN_BATCH_USD` ($50) or its oldest payout is `REWARDS_MAX_WAIT_MS`
+(24h) old.
+
+- `REWARDS_ENABLED=1` turns it on — apply migration 0008 first.
+- `REWARDS_EXECUTOR=dryrun` (default) prices at Hyperliquid's HOOD mark and sends nothing; its
+  rows are tagged `executor='dryrun'` and the app labels them simulated. `robinhood_chain` isn't
+  built yet and refuses to start.
+- Anything interrupted mid-swap or mid-send becomes `needs_review` and is never retried
+  automatically — check the chain, then fix the row by hand.
+- Docker worker only; `worker-cf/` has no rewards loop.
+
 ## Schema migrations
 
 `db/schema.sql` (idempotent — `CREATE TABLE IF NOT EXISTS` throughout) is still applied by hand

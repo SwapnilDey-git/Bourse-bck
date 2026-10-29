@@ -15,7 +15,8 @@
 
 import * as hl from "../../src/lib/hl";
 import { classify } from "../../src/lib/symbols";
-import { FRESH_MAX_AGE_DAYS, WINDOW_DAYS } from "../../src/lib/wallets/metrics";
+import { FRESH_MAX_AGE_DAYS } from "../../src/lib/wallets/metrics";
+import type { RetainOpts, SmartRule } from "../../src/lib/wallets/ingest";
 import { runSyncTick, runDeriveTick, runFreshTick, runRetainTick, DAY_MS, type IngestDb } from "../../src/lib/wallets/ingest";
 import { makeDb, ping } from "./db";
 
@@ -35,6 +36,16 @@ export interface Env {
   FRESH_INTERVAL_MS?: string;
   BACKFILL_DAYS?: string;
   FILL_RETENTION_DAYS?: string;
+  RAW_RETENTION_DAYS?: string;
+  DAILY_RETENTION_DAYS?: string;
+  TRADE_RETENTION_DAYS?: string;
+  FLOW_RETENTION_DAYS?: string;
+  PNL_HOURLY_RETENTION_DAYS?: string;
+  TRADE_MIN_NOTIONAL?: string;
+  METRICS_WINDOW_DAYS?: string;
+  SMART_MIN_PNL?: string;
+  SMART_MIN_WINRATE?: string;
+  SMART_MAX_FILLS_PER_DAY?: string;
 }
 
 const numEnv = (v: string | undefined, dflt: number) => {
@@ -55,7 +66,8 @@ export class Ingestor {
   private dex: string;
   private cfg: {
     syncMs: number; syncBatch: number; syncPages: number; syncConcurrency: number; syncLeaseMs: number;
-    deriveMs: number; flushMs: number; keepRaw: number; freshMs: number; backfillDays: number; retentionDays: number;
+    deriveMs: number; flushMs: number; keepRaw: number; freshMs: number; backfillDays: number;
+    retain: RetainOpts; tradeMinNotional: number; metricsWindowDays: number; smart: SmartRule;
   };
 
   private coins: string[] = [];
@@ -84,8 +96,22 @@ export class Ingestor {
       keepRaw: numEnv(env.RAW_FILLS_PER_WALLET, 50),
       freshMs: numEnv(env.FRESH_INTERVAL_MS, 300_000),
       backfillDays: numEnv(env.BACKFILL_DAYS, 60),
-      // The 60-day metrics window plus the one partial UTC day it can reach into.
-      retentionDays: numEnv(env.FILL_RETENTION_DAYS, 61),
+      // Same per-table retention, floor and smart rule as ../worker/src/config.ts
+      // (see there for why fill_daily is kept forever).
+      retain: {
+        rawDays: numEnv(env.RAW_RETENTION_DAYS, numEnv(env.FILL_RETENTION_DAYS, 61)),
+        dailyDays: numEnv(env.DAILY_RETENTION_DAYS, 0),
+        tradeDays: numEnv(env.TRADE_RETENTION_DAYS, 31),
+        flowDays: numEnv(env.FLOW_RETENTION_DAYS, 35),
+        pnlHourlyDays: numEnv(env.PNL_HOURLY_RETENTION_DAYS, 8),
+      },
+      tradeMinNotional: numEnv(env.TRADE_MIN_NOTIONAL, 10_000),
+      metricsWindowDays: numEnv(env.METRICS_WINDOW_DAYS, 0),
+      smart: {
+        minPnl: numEnv(env.SMART_MIN_PNL, 10_000),
+        minWinRate: numEnv(env.SMART_MIN_WINRATE, 0.4),
+        maxFillsPerDay: numEnv(env.SMART_MAX_FILLS_PER_DAY, 500),
+      },
     };
     this.loops = {
       flush: { every: this.cfg.flushMs, next: 0 },
@@ -233,6 +259,7 @@ export class Ingestor {
         maxPages: this.cfg.syncPages,
         backfillDays: this.cfg.backfillDays,
         keepRaw: this.cfg.keepRaw,
+        tradeMinNotional: this.cfg.tradeMinNotional,
         batchSize: this.cfg.syncBatch,
         concurrency: this.cfg.syncConcurrency,
         leaseMs: this.cfg.syncLeaseMs,
@@ -245,7 +272,7 @@ export class Ingestor {
   }
 
   private async derive() {
-    const { processed } = await runDeriveTick(this.db, { windowDays: WINDOW_DAYS });
+    const { processed } = await runDeriveTick(this.db, { windowDays: this.cfg.metricsWindowDays, smart: this.cfg.smart });
     if (processed) console.log(`[cf] derive ${processed} wallets`);
   }
 
@@ -255,7 +282,7 @@ export class Ingestor {
   }
 
   private async retain() {
-    const deleted = await runRetainTick(this.db, { retentionDays: this.cfg.retentionDays });
-    if (deleted) console.log(`[cf] retain -${deleted} fills older than ${this.cfg.retentionDays}d`);
+    const deleted = await runRetainTick(this.db, this.cfg.retain);
+    if (deleted) console.log(`[cf] retain -${deleted} rows past retention`);
   }
 }

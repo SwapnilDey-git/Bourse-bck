@@ -174,6 +174,7 @@ export type Fill = {
   tid: number;
   startPosition: string;
   crossed: boolean;
+  builderFee?: string; // USD charged on top for the builder (Bourse), only on builder-routed orders
 };
 
 // userFillsByTime — the indexer's sync call. Bounded window per request; the
@@ -184,12 +185,15 @@ export type Fill = {
 const FILLS_PAGE_CAP = 2000;
 const fillsWeight = (n: number) => 20 + Math.floor(n / 20);
 const FILLS_PAGE_MAX_WEIGHT = fillsWeight(FILLS_PAGE_CAP); // 120, reserved per page, refunded down
+// `aggregate: false` returns every partial fill with its own tid — what the
+// fee ledger needs, since it records each fill exactly once by tid.
 export async function userFillsByTime(
   user: string,
   startTime: number,
-  endTime?: number
+  endTime?: number,
+  aggregate = true,
 ): Promise<Fill[]> {
-  const req: Record<string, unknown> = { type: "userFillsByTime", user, startTime, aggregateByTime: true };
+  const req: Record<string, unknown> = { type: "userFillsByTime", user, startTime, aggregateByTime: aggregate };
   if (endTime != null) req.endTime = endTime;
   return postInfo<Fill[]>(req, FILLS_PAGE_MAX_WEIGHT, (fills) => fillsWeight(fills.length) - FILLS_PAGE_MAX_WEIGHT);
 }
@@ -206,7 +210,7 @@ export async function userFillsByTime(
 export async function userFillsPaged(
   user: string,
   startTime: number,
-  opts?: { endTime?: number; maxPages?: number },
+  opts?: { endTime?: number; maxPages?: number; aggregate?: boolean },
 ): Promise<{ fills: Fill[]; drained: boolean }> {
   const maxPages = opts?.maxPages ?? 200;
   const out: Fill[] = [];
@@ -214,7 +218,7 @@ export async function userFillsPaged(
   let cursor = startTime;
   let drained = false;
   for (let page = 0; page < maxPages; page++) {
-    const batch = await userFillsByTime(user, cursor, opts?.endTime);
+    const batch = await userFillsByTime(user, cursor, opts?.endTime, opts?.aggregate ?? true);
     let maxT = cursor;
     for (const f of batch) {
       if (seen.has(f.tid)) continue;

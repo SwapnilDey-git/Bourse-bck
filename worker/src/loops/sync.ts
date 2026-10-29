@@ -24,6 +24,7 @@ async function tick() {
         maxPages: config.syncMaxPagesPerWallet,
         backfillDays: config.backfillDays,
         keepRaw: config.rawFillsPerWallet,
+        tradeMinNotional: config.tradeMinNotional,
         batchSize: config.syncBatchSize,
         concurrency: config.syncConcurrency,
         leaseMs: config.syncLeaseMs,

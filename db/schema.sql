@@ -126,6 +126,13 @@ CREATE TABLE IF NOT EXISTS wallet_metrics (
 CREATE INDEX IF NOT EXISTS metrics_pnl_idx      ON wallet_metrics (realized_pnl DESC);
 CREATE INDEX IF NOT EXISTS metrics_winrate_idx  ON wallet_metrics (win_rate DESC) WHERE qualifies_winrate;
 CREATE INDEX IF NOT EXISTS metrics_activity_idx ON wallet_metrics (trade_count DESC);
+-- Migration 0007: is_smart (brief item 1) and the wallet-signal tables
+-- (trade, ticker_flow_hourly, wallet_pnl_hourly) — see
+-- db/migrations/0007_wallet_signals.sql for their definitions and why. Since
+-- 0007 the derive loop reads ALL of fill_daily (METRICS_WINDOW_DAYS=0), not
+-- the 60-day window described above, and fill_daily is no longer pruned.
+ALTER TABLE wallet_metrics ADD COLUMN IF NOT EXISTS is_smart BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS metrics_smart_idx ON wallet_metrics (address) WHERE is_smart;
 
 -- ── Accounts (migration 0002) ─────────────────────────────────────────────
 -- Resolves PRD §11 Q3 (DESIGN.md §4a/§4b, PROPOSAL): "browse open, sign in to

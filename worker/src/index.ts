@@ -13,6 +13,7 @@ import { startSync, stopSync } from "./loops/sync";
 import { startDerive, stopDerive } from "./loops/derive";
 import { startFresh, stopFresh } from "./loops/fresh";
 import { startRetain, stopRetain } from "./loops/retain";
+import { startRewards, stopRewards } from "./loops/rewards";
 import { startHeartbeatLog, stopHeartbeatLog, startHealthServer, stopHealthServer } from "./health";
 
 async function main() {
@@ -35,15 +36,17 @@ async function main() {
   startDerive();
   startFresh();
   startRetain();
+  if (config.rewards.enabled) await startRewards();
   startHeartbeatLog();
   if (config.healthPort) startHealthServer(config.healthPort);
-  console.log("[worker] all five loops running");
+  console.log(`[worker] all ${config.rewards.enabled ? "six" : "five"} loops running`);
 }
 
 async function shutdown(sig: string) {
   console.log(`[worker] ${sig} — draining`);
   stopHealthServer();
   stopHeartbeatLog();
+  await stopRewards();
   stopRetain();
   stopFresh();
   stopDerive();

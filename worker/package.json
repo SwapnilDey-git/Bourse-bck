@@ -13,7 +13,10 @@
     "migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
+    "@turnkey/sdk-server": "^8.8.0",
+    "@turnkey/viem": "^0.14.48",
     "pg": "^8.13.1",
+    "viem": "^2.57.13",
     "ws": "^8.18.0"
   },
   "devDependencies": {

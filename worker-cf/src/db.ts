@@ -11,9 +11,12 @@
 // for why each method exists.
 
 import { neon } from "@neondatabase/serverless";
-import { nextAttemptDelay, type IngestDb, type IngestBatch, type SyncTarget } from "../../src/lib/wallets/ingest";
+import {
+  nextAttemptDelay, type IngestDb, type IngestBatch, type SyncTarget, type SmartRule, type RetainCutoffs,
+} from "../../src/lib/wallets/ingest";
 import {
   INGEST_FILLS_SQL, TRIM_RAW_FILLS_SQL, RECOMPUTE_METRICS_SQL, PRUNE_DAILY_SQL, PRUNE_RAW_SQL,
+  PRUNE_TRADE_SQL, PRUNE_FLOW_SQL, PRUNE_PNL_HOURLY_SQL,
   UPSERT_WALLETS_SQL, CLAIM_SYNC_BATCH_SQL, RECORD_SYNC_FAILURE_SQL,
 } from "../../src/lib/wallets/sql";
 
@@ -48,6 +51,8 @@ export function makeDb(url: string): IngestDb {
     async ingestFills(b: IngestBatch): Promise<number> {
       const r = await rows<{ counted: number }>(INGEST_FILLS_SQL, [
         JSON.stringify(b.tail), b.boundaryTids, JSON.stringify(b.daily), b.address, b.watermark,
+        JSON.stringify(b.trades), JSON.stringify(b.flow), JSON.stringify(b.pnlHours), JSON.stringify(b.boundaryLegs),
+        b.tradeMinNotional,
       ]);
       await rows(TRIM_RAW_FILLS_SQL, [b.address, b.keepRaw]);
       return Number(r[0]?.counted ?? 0);
@@ -73,8 +78,8 @@ export function makeDb(url: string): IngestDb {
     },
 
     // ── derive ────────────────────────────────────────────────────────────
-    async recomputeMetrics(windowDays: number): Promise<number> {
-      return (await rows(RECOMPUTE_METRICS_SQL, [windowDays])).length;
+    async recomputeMetrics(windowDays: number, smart: SmartRule): Promise<number> {
+      return (await rows(RECOMPUTE_METRICS_SQL, [windowDays, smart.minPnl, smart.minWinRate, smart.maxFillsPerDay])).length;
     },
 
     // ── fresh-flag ────────────────────────────────────────────────────────
@@ -94,13 +99,22 @@ export function makeDb(url: string): IngestDb {
     // Batched so the FIRST run against a months-old backlog can't hold one
     // long DELETE open on the HTTP driver — it works down PRUNE_BATCHES
     // chunks per call and picks up where it left off on the next alarm tick.
-    async pruneOldFills(beforeMs: number): Promise<number> {
-      let total = (await rows(`${PRUNE_DAILY_SQL} RETURNING 1`, [beforeMs])).length;
-      for (let i = 0; i < PRUNE_BATCHES; i++) {
-        const r = await rows<{ tid: number }>(`${PRUNE_RAW_SQL} RETURNING tid`, [beforeMs, PRUNE_BATCH_SIZE]);
-        total += r.length;
-        if (r.length < PRUNE_BATCH_SIZE) break; // caught up
-      }
+    async pruneOld(c: RetainCutoffs): Promise<number> {
+      const batched = async (text: string, beforeMs: number) => {
+        let n = 0;
+        for (let i = 0; i < PRUNE_BATCHES; i++) {
+          const r = await rows(`${text} RETURNING 1`, [beforeMs, PRUNE_BATCH_SIZE]);
+          n += r.length;
+          if (r.length < PRUNE_BATCH_SIZE) break; // caught up
+        }
+        return n;
+      };
+      let total = 0;
+      if (c.dailyBeforeMs != null) total += (await rows(`${PRUNE_DAILY_SQL} RETURNING 1`, [c.dailyBeforeMs])).length;
+      total += (await rows(`${PRUNE_FLOW_SQL} RETURNING 1`, [c.flowBeforeMs])).length;
+      total += await batched(PRUNE_RAW_SQL, c.rawBeforeMs);
+      total += await batched(PRUNE_TRADE_SQL, c.tradeBeforeMs);
+      total += await batched(PRUNE_PNL_HOURLY_SQL, c.pnlHourlyBeforeMs);
       return total;
     },
   };

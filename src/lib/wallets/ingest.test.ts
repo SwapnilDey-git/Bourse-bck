@@ -8,6 +8,9 @@ import {
   runDeriveTick,
   runFreshTick,
   planIngest,
+  legsOf,
+  signalAggs,
+  runRetainTick,
   type FillInsert,
   type IngestDb,
   type SyncTarget,
@@ -86,7 +89,7 @@ function fakeDb(overrides: Partial<IngestDb> = {}): IngestDb {
     recordSyncFailure: vi.fn().mockResolvedValue(undefined),
     recomputeMetrics: vi.fn().mockResolvedValue(0),
     refreshFreshFlags: vi.fn().mockResolvedValue(0),
-    pruneOldFills: vi.fn().mockResolvedValue(0),
+    pruneOld: vi.fn().mockResolvedValue(0),
     ...overrides,
   };
 }
@@ -110,7 +113,7 @@ describe("runSyncTick", () => {
     const outcomes: Record<string, unknown> = {};
     const result = await runSyncTick(
       db,
-      { dex: "xyz", maxPages: 6, backfillDays: 60, keepRaw: 50, batchSize: 15, concurrency: 4, leaseMs: 120_000 },
+      { dex: "xyz", maxPages: 6, backfillDays: 60, keepRaw: 50, tradeMinNotional: 10_000, batchSize: 15, concurrency: 4, leaseMs: 120_000 },
       (address, outcome) => { outcomes[address] = outcome; },
     );
 
@@ -129,7 +132,7 @@ describe("runSyncTick", () => {
     vi.spyOn(hlModule, "userFillsPaged").mockRejectedValue(new Error("HL 500"));
     const db = fakeDb({ claimSyncBatch: vi.fn().mockResolvedValue([target]) });
 
-    const result = await runSyncTick(db, { dex: "xyz", maxPages: 6, backfillDays: 60, keepRaw: 50, batchSize: 15, concurrency: 4, leaseMs: 120_000 });
+    const result = await runSyncTick(db, { dex: "xyz", maxPages: 6, backfillDays: 60, keepRaw: 50, tradeMinNotional: 10_000, batchSize: 15, concurrency: 4, leaseMs: 120_000 });
 
     expect(result.totalInserted).toBe(0);
     expect(db.recordSyncFailure).toHaveBeenCalledWith("0xdead", "HL 500");
@@ -140,8 +143,9 @@ describe("runSyncTick", () => {
 describe("runDeriveTick", () => {
   it("delegates the whole window to one recomputeMetrics call", async () => {
     const db = fakeDb({ recomputeMetrics: vi.fn().mockResolvedValue(7) });
-    await expect(runDeriveTick(db, { windowDays: 60 })).resolves.toEqual({ processed: 7 });
-    expect(db.recomputeMetrics).toHaveBeenCalledWith(60);
+    const smart = { minPnl: 10_000, minWinRate: 0.4, maxFillsPerDay: 500 };
+    await expect(runDeriveTick(db, { windowDays: 0, smart })).resolves.toEqual({ processed: 7 });
+    expect(db.recomputeMetrics).toHaveBeenCalledWith(0, smart);
   });
 });
 
@@ -149,7 +153,7 @@ const DAY = 86_400_000;
 function fill(tid: number, time: number, extra: Partial<FillInsert> = {}): FillInsert {
   return {
     tid, address: "0xabc", coin: "xyz:NVDA", ticker: "NVDA", side: "B", dir: "Open Long", leveraged: true,
-    sz: 1, px: 100, notional: 100, closedPnl: 0, fee: 0, isClose: false, time, ...extra,
+    sz: 1, px: 100, notional: 100, closedPnl: 0, fee: 0, isClose: false, time, oid: tid, startPosition: 0, ...extra,
   };
 }
 
@@ -190,5 +194,61 @@ describe("runFreshTick", () => {
     const db = fakeDb({ refreshFreshFlags: vi.fn().mockResolvedValue(3) });
     await expect(runFreshTick(db, 30)).resolves.toBe(3);
     expect(db.refreshFreshFlags).toHaveBeenCalledWith(30);
+  });
+});
+
+describe("legsOf", () => {
+  it("maps plain opens and closes to one leg each", () => {
+    expect(legsOf(fill(1, 1, { dir: "Open Long" })).map((l) => l.action)).toEqual(["open_long"]);
+    expect(legsOf(fill(1, 1, { dir: "Close Short" })).map((l) => l.action)).toEqual(["close_short"]);
+  });
+
+  it("splits a flip into its close and open legs at |startPosition|", () => {
+    // Long 3 → short 2: sells 5, closing 3 long and opening 2 short.
+    const legs = legsOf(fill(1, 1, { dir: "Long > Short", sz: 5, px: 10, startPosition: 3, closedPnl: 7 }));
+    expect(legs).toEqual([
+      expect.objectContaining({ action: "close_long", sz: 3, notional: 30, closedPnl: 7 }),
+      expect.objectContaining({ action: "open_short", sz: 2, notional: 20, closedPnl: 0 }),
+    ]);
+  });
+
+  it("treats liquidations and ADL as closes of the side held, and skips settlement", () => {
+    expect(legsOf(fill(1, 1, { dir: "Liquidated Isolated Short", startPosition: -4 }))[0].action).toBe("close_short");
+    expect(legsOf(fill(1, 1, { dir: "Auto-Deleveraging", startPosition: 2 }))[0].action).toBe("close_long");
+    expect(legsOf(fill(1, 1, { dir: "Settlement" }))).toEqual([]);
+  });
+});
+
+describe("signalAggs", () => {
+  it("sums an order's fills into one trade, and buckets flow and P&L by UTC hour", () => {
+    const H = 3_600_000;
+    const rows = [
+      fill(1, 5 * H + 10, { oid: 9, notional: 6_000, sz: 60, px: 100 }),
+      fill(2, 5 * H + 20, { oid: 9, notional: 6_000, sz: 60, px: 100 }),
+      fill(3, 6 * H + 1, { oid: 10, dir: "Close Long", isClose: true, closedPnl: 40, sz: 1, px: 100 }),
+    ];
+    const { trades, flow, pnlHours } = signalAggs(rows);
+    expect(trades.find((t) => t.oid === 9)).toMatchObject({ action: "open_long", notional: 12_000, sz: 120, fills: 2, firstMs: 5 * H + 10, lastMs: 5 * H + 20 });
+    expect(flow).toEqual(expect.arrayContaining([
+      { ticker: "NVDA", hourMs: 5 * H, action: "open_long", notional: 12_000, n: 2 },
+      { ticker: "NVDA", hourMs: 6 * H, action: "close_long", notional: 100, n: 1 },
+    ]));
+    expect(pnlHours).toEqual([{ hourMs: 6 * H, pnl: 40, closes: 1 }]);
+  });
+
+  it("counts only new-for-certain rows; boundary rows travel as legs for the tid check", () => {
+    const wm = 5_000;
+    const plan = planIngest("0xabc", [fill(1, wm), fill(2, 6_000)], wm, 50, 10_000);
+    expect(plan.trades.map((t) => t.oid)).toEqual([2]);
+    expect(plan.boundaryLegs.map((l) => l.tid)).toEqual([1]);
+    expect(plan.tradeMinNotional).toBe(10_000);
+  });
+});
+
+describe("runRetainTick", () => {
+  it("keeps fill_daily forever when its retention is 0", async () => {
+    const db = fakeDb();
+    await runRetainTick(db, { rawDays: 61, dailyDays: 0, tradeDays: 31, flowDays: 35, pnlHourlyDays: 8 });
+    expect(db.pruneOld).toHaveBeenCalledWith(expect.objectContaining({ dailyBeforeMs: null }));
   });
 });
