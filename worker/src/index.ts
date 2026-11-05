@@ -30,6 +30,18 @@ async function main() {
     process.exit(1);
   }
 
+  if (config.rewardsOnly) {
+    if (!config.rewards.enabled) {
+      console.error("FATAL: WORKER_LOOPS=rewards needs REWARDS_ENABLED=1 — there'd be nothing to run.");
+      process.exit(1);
+    }
+    console.log(`[worker] rewards only · executor=${config.rewards.executor} · ${process.env.HL_INFO_URL?.trim() || "mainnet"}`);
+    await startRewards();
+    startHeartbeatLog();
+    if (config.healthPort) startHealthServer(config.healthPort);
+    return;
+  }
+
   console.log(`[worker] starting · dex=${config.dex} · sync every ${config.syncIntervalMs}ms (batch ${config.syncBatchSize})`);
   await startDiscover();
   startSync();

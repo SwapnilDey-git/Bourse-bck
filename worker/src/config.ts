@@ -94,6 +94,11 @@ export const config = {
   // opt-in rather than changing the default deploy shape.
   healthPort: process.env.HEALTH_PORT ? num("HEALTH_PORT", 0) : undefined,
 
+  // WORKER_LOOPS=rewards runs the rewards loop alone (with REWARDS_ENABLED=1):
+  // a second process for staging tests that never touches wallet ingestion, so
+  // the one-writer-per-database rule for those loops holds. Unset: all loops.
+  rewardsOnly: process.env.WORKER_LOOPS?.trim() === "rewards",
+
   // Rewards (loops/rewards.ts, migration 0008). Off unless REWARDS_ENABLED=1 —
   // the tables have to exist first. The executor defaults to 'dryrun', which
   // prices payouts at Hyperliquid's HOOD mark and sends nothing.

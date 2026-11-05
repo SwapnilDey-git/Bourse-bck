@@ -6,7 +6,10 @@
 // weight ourselves. WS live-prices arrive in the hardening phase; polling this
 // at 5s for one dex is ~240 wt/min, well under the 1200 cap.
 
-const INFO_URL = "https://api.hyperliquid.xyz/info";
+// HL_INFO_URL points the worker at Hyperliquid testnet
+// (https://api.hyperliquid-testnet.xyz/info) for staging tests of the rewards
+// loop. Unset everywhere else: mainnet. (process is absent on Cloudflare's runtime.)
+const INFO_URL = (typeof process !== "undefined" && process.env?.HL_INFO_URL?.trim()) || "https://api.hyperliquid.xyz/info";
 
 // `cache: "no-store"` defeats Next.js's fetch caching (needed for live-data freshness
 // in the app), but the Cloudflare Workers runtime (workerd) throws on the `cache`
