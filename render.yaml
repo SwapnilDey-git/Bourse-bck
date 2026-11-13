@@ -29,6 +29,8 @@ services:
       # pinned here so the running service is self-documenting.
       - key: BOURSE_DEX
         value: xyz
+      - key: REFERRALS_ENABLED
+        value: "1"
       - key: HL_WS_URL
         value: wss://api.hyperliquid.xyz/ws
       # Pace the budget-dominating sync loop. Defaults are conservative; override

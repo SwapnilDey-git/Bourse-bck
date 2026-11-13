@@ -31,11 +31,11 @@ async function main() {
   }
 
   if (config.rewardsOnly) {
-    if (!config.rewards.enabled) {
-      console.error("FATAL: WORKER_LOOPS=rewards needs REWARDS_ENABLED=1 — there'd be nothing to run.");
+    if (!config.rewards.enabled && !config.referrals.enabled) {
+      console.error("FATAL: WORKER_LOOPS=rewards needs REWARDS_ENABLED=1 or REFERRALS_ENABLED=1 — there'd be nothing to run.");
       process.exit(1);
     }
-    console.log(`[worker] rewards only · executor=${config.rewards.executor} · ${process.env.HL_INFO_URL?.trim() || "mainnet"}`);
+    console.log(`[worker] trade accounting only · rewards=${config.rewards.enabled} · referrals=${config.referrals.enabled} · ${process.env.HL_INFO_URL?.trim() || "mainnet"}`);
     await startRewards();
     startHeartbeatLog();
     if (config.healthPort) startHealthServer(config.healthPort);
@@ -48,10 +48,10 @@ async function main() {
   startDerive();
   startFresh();
   startRetain();
-  if (config.rewards.enabled) await startRewards();
+  if (config.rewards.enabled || config.referrals.enabled) await startRewards();
   startHeartbeatLog();
   if (config.healthPort) startHealthServer(config.healthPort);
-  console.log(`[worker] all ${config.rewards.enabled ? "six" : "five"} loops running`);
+  console.log(`[worker] all ${config.rewards.enabled || config.referrals.enabled ? "six" : "five"} loops running`);
 }
 
 async function shutdown(sig: string) {
