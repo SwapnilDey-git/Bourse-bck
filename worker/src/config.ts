@@ -101,7 +101,11 @@ export const config = {
 
   // Referral accounting shares the trading-wallet fill poll with rewards but
   // is independently switchable. It records all fills, including fee-free
-  // ones, after migration 0010 has been applied.
+  // ones, after migration 0010 has been applied (checked at startup; if it's
+  // missing, referrals stay off). Only fills after a wallet's attribution
+  // exists are counted — earlier ones are passed by the watermark, not
+  // backfilled. Enable per environment on the host, not in render.yaml /
+  // .do/app.yaml, so production can't switch on before its DB is migrated.
   referrals: {
     enabled: process.env.REFERRALS_ENABLED === "1",
   },

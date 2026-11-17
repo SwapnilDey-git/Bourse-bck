@@ -54,24 +54,54 @@ async function syncFees(): Promise<number> {
   for (const w of wallets.rows) {
     const activeSince = [
       ...(config.rewards.enabled ? [Number(w.fees_since)] : []),
-      ...(config.referrals.enabled ? [Number(w.referrals_since)] : []),
+      ...(referralsOn ? [Number(w.referrals_since)] : []),
     ];
     if (!activeSince.length) continue;
     const since = Math.min(...activeSince);
     const { fills } = await hl.userFillsPaged(w.address, since, { maxPages: config.rewards.feeSyncMaxPages, aggregate: false });
     if (!fills.length) continue;
     const newest = fills.reduce((m, f) => Math.max(m, f.time), since);
-    const rows = config.rewards.enabled ? feeRowsFromHlFills(w.address, fills) : [];
-    const volumeRows = config.referrals.enabled ? referralVolumeRowsFromHlFills(w.address, fills, config.dex) : [];
-    recorded += await inTx(async (c) => {
-      if (volumeRows.length) await c.query(RECORD_REFERRAL_VOLUME_SQL, [JSON.stringify(volumeRows)]);
-      const n = rows.length ? (await c.query<{ inserted: number }>(RECORD_FEES_SQL, [JSON.stringify(rows)])).rows[0].inserted : 0;
-      if (config.rewards.enabled) await c.query(`UPDATE trading_wallet SET fees_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
-      if (config.referrals.enabled) await c.query(`UPDATE trading_wallet SET referrals_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
-      return n;
-    });
+
+    // Fees and referral volume commit separately: a referral failure must
+    // never hold back the fee ledger (and HOOD payouts) — it just retries
+    // from its own watermark next tick.
+    if (config.rewards.enabled) {
+      const rows = feeRowsFromHlFills(w.address, fills);
+      recorded += await inTx(async (c) => {
+        const n = rows.length ? (await c.query<{ inserted: number }>(RECORD_FEES_SQL, [JSON.stringify(rows)])).rows[0].inserted : 0;
+        await c.query(`UPDATE trading_wallet SET fees_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
+        return n;
+      });
+    }
+    if (referralsOn) {
+      const volumeRows = referralVolumeRowsFromHlFills(w.address, fills, config.dex);
+      try {
+        await inTx(async (c) => {
+          if (volumeRows.length) await c.query(RECORD_REFERRAL_VOLUME_SQL, [JSON.stringify(volumeRows)]);
+          await c.query(`UPDATE trading_wallet SET referrals_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
+        });
+      } catch (err) {
+        console.error(`[referrals] volume sync failed for ${w.address}, will retry:`, (err as Error).message);
+      }
+    }
   }
   return recorded;
+}
+
+// Referrals need migration 0010. If it isn't applied yet, say so once and run
+// without referrals rather than failing every tick (which would also stall
+// rewards fee sync).
+let referralsOn = false;
+async function referralSchemaReady(): Promise<boolean> {
+  try {
+    await pool.query(`SELECT referrals_synced_ms FROM trading_wallet LIMIT 0`);
+    await pool.query(`SELECT 1 FROM referral_volume_event LIMIT 0`);
+    await pool.query(`SELECT 1 FROM referral_attribution LIMIT 0`);
+    return true;
+  } catch (err) {
+    console.error(`[referrals] REFERRALS_ENABLED=1 but migration 0010 isn't applied (${(err as Error).message}) — referrals OFF until it is and the worker restarts`);
+    return false;
+  }
 }
 
 // ── 3 · send ─────────────────────────────────────────────────────────────────
@@ -206,7 +236,12 @@ export async function startRewards() {
     }
     console.log(`[rewards] executor=${executor!.name} · threshold $${config.rewards.hoodThresholdUsd} · batch at $${config.rewards.minBatchUsd} or ${config.rewards.maxWaitMs / 3_600_000}h`);
   }
-  if (config.referrals.enabled) console.log("[referrals] Hyperliquid volume accounting enabled");
+  referralsOn = config.referrals.enabled && (await referralSchemaReady());
+  if (referralsOn) console.log("[referrals] Hyperliquid volume accounting enabled");
+  if (!config.rewards.enabled && !referralsOn) {
+    console.warn("[rewards] nothing to run (rewards off, referrals unavailable) — loop not started");
+    return;
+  }
   timer = setInterval(tick, config.rewards.intervalMs);
   tick();
 }

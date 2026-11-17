@@ -39,6 +39,3 @@ workers:
       - key: BOURSE_DEX
         scope: RUN_TIME
         value: xyz
-      - key: REFERRALS_ENABLED
-        scope: RUN_TIME
-        value: "1"
