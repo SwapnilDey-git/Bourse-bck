@@ -99,6 +99,17 @@ export const config = {
   // the one-writer-per-database rule for those loops holds. Unset: all loops.
   rewardsOnly: process.env.WORKER_LOOPS?.trim() === "rewards",
 
+  // Referral accounting shares the trading-wallet fill poll with rewards but
+  // is independently switchable. It records all fills, including fee-free
+  // ones, after migration 0010 has been applied (checked at startup; if it's
+  // missing, referrals stay off). Only fills after a wallet's attribution
+  // exists are counted — earlier ones are passed by the watermark, not
+  // backfilled. Enable per environment on the host, not in render.yaml /
+  // .do/app.yaml, so production can't switch on before its DB is migrated.
+  referrals: {
+    enabled: process.env.REFERRALS_ENABLED === "1",
+  },
+
   // Rewards (loops/rewards.ts, migration 0008). Off unless REWARDS_ENABLED=1 —
   // the tables have to exist first. The executor defaults to 'dryrun', which
   // prices payouts at Hyperliquid's HOOD mark and sends nothing.

@@ -85,6 +85,12 @@ swap once it reaches `REWARDS_MIN_BATCH_USD` ($50) or its oldest payout is `REWA
   automatically — check the chain, then fix the row by hand.
 - Docker worker only; `worker-cf/` has no rewards loop.
 
+The same fill poll also records referred trading volume after migration 0010.
+Set `REFERRALS_ENABLED=1`; this can run with rewards disabled and counts every
+execution, including fills that carry no builder fee. The Cloudflare worker
+does not have this trade-accounting loop. Render and DigitalOcean specs enable
+it; on Railway, add `REFERRALS_ENABLED=1` in the service variables.
+
 ## Schema migrations
 
 `db/schema.sql` (idempotent — `CREATE TABLE IF NOT EXISTS` throughout) is still applied by hand

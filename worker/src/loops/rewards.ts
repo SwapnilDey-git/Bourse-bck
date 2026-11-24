@@ -18,7 +18,8 @@ import type { PoolClient } from "pg";
 import { config } from "../config";
 import { hl, feeRowsFromHlFills, allocateHood, batchDue, toUnits, fromUnits, USD_DP, HOOD_DP,
   RECORD_FEES_SQL, QUEUE_PAYOUTS_SQL, ASSIGN_PAYOUT_ADDRESSES_SQL, QUEUE_STATE_SQL, OPEN_BATCH_SQL,
-  RESUMABLE_BATCHES_SQL, BATCH_PAYOUTS_SQL, FLAG_INTERRUPTED_SQL } from "../core";
+  RESUMABLE_BATCHES_SQL, BATCH_PAYOUTS_SQL, FLAG_INTERRUPTED_SQL,
+  referralVolumeRowsFromHlFills, RECORD_REFERRAL_VOLUME_SQL } from "../core";
 import { pool } from "../db";
 import { reportTick } from "../health";
 import { makeExecutor, NotSentError, type RewardsExecutor } from "../rewards/executor";
@@ -43,24 +44,64 @@ async function inTx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
 // time: a fill landing in that same millisecond isn't missed, and the ones
 // already recorded are skipped by trade_fee's UNIQUE.
 async function syncFees(): Promise<number> {
-  const wallets = await pool.query<{ address: string; since: string }>(
-    `SELECT address, GREATEST(fees_synced_ms, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint)::text AS since
+  const wallets = await pool.query<{ address: string; fees_since: string; referrals_since: string }>(
+    `SELECT address,
+            GREATEST(fees_synced_ms, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint)::text AS fees_since,
+            GREATEST(referrals_synced_ms, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint)::text AS referrals_since
      FROM trading_wallet WHERE address IS NOT NULL`,
   );
   let recorded = 0;
   for (const w of wallets.rows) {
-    const since = Number(w.since);
+    const activeSince = [
+      ...(config.rewards.enabled ? [Number(w.fees_since)] : []),
+      ...(referralsOn ? [Number(w.referrals_since)] : []),
+    ];
+    if (!activeSince.length) continue;
+    const since = Math.min(...activeSince);
     const { fills } = await hl.userFillsPaged(w.address, since, { maxPages: config.rewards.feeSyncMaxPages, aggregate: false });
     if (!fills.length) continue;
     const newest = fills.reduce((m, f) => Math.max(m, f.time), since);
-    const rows = feeRowsFromHlFills(w.address, fills);
-    recorded += await inTx(async (c) => {
-      const n = rows.length ? (await c.query<{ inserted: number }>(RECORD_FEES_SQL, [JSON.stringify(rows)])).rows[0].inserted : 0;
-      await c.query(`UPDATE trading_wallet SET fees_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
-      return n;
-    });
+
+    // Fees and referral volume commit separately: a referral failure must
+    // never hold back the fee ledger (and HOOD payouts) — it just retries
+    // from its own watermark next tick.
+    if (config.rewards.enabled) {
+      const rows = feeRowsFromHlFills(w.address, fills);
+      recorded += await inTx(async (c) => {
+        const n = rows.length ? (await c.query<{ inserted: number }>(RECORD_FEES_SQL, [JSON.stringify(rows)])).rows[0].inserted : 0;
+        await c.query(`UPDATE trading_wallet SET fees_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
+        return n;
+      });
+    }
+    if (referralsOn) {
+      const volumeRows = referralVolumeRowsFromHlFills(w.address, fills, config.dex);
+      try {
+        await inTx(async (c) => {
+          if (volumeRows.length) await c.query(RECORD_REFERRAL_VOLUME_SQL, [JSON.stringify(volumeRows)]);
+          await c.query(`UPDATE trading_wallet SET referrals_synced_ms = $2 WHERE address = $1`, [w.address, newest]);
+        });
+      } catch (err) {
+        console.error(`[referrals] volume sync failed for ${w.address}, will retry:`, (err as Error).message);
+      }
+    }
   }
   return recorded;
+}
+
+// Referrals need migration 0010. If it isn't applied yet, say so once and run
+// without referrals rather than failing every tick (which would also stall
+// rewards fee sync).
+let referralsOn = false;
+async function referralSchemaReady(): Promise<boolean> {
+  try {
+    await pool.query(`SELECT referrals_synced_ms FROM trading_wallet LIMIT 0`);
+    await pool.query(`SELECT 1 FROM referral_volume_event LIMIT 0`);
+    await pool.query(`SELECT 1 FROM referral_attribution LIMIT 0`);
+    return true;
+  } catch (err) {
+    console.error(`[referrals] REFERRALS_ENABLED=1 but migration 0010 isn't applied (${(err as Error).message}) — referrals OFF until it is and the worker restarts`);
+    return false;
+  }
 }
 
 // ── 3 · send ─────────────────────────────────────────────────────────────────
@@ -167,16 +208,16 @@ let executor: RewardsExecutor | null = null;
 let running: Promise<void> | null = null;
 
 function tick() {
-  if (running || !executor) return; // a slow swap must never overlap the next tick
+  if (running) return; // a slow sync/swap must never overlap the next tick
   running = runTick(executor).finally(() => { running = null; });
 }
 
-async function runTick(executor: RewardsExecutor) {
+async function runTick(executor: RewardsExecutor | null) {
   let tickError: string | undefined;
   try {
     const fees = await syncFees();
-    const { queued, sent } = await payOut(executor);
-    if (fees || queued || sent) console.log(`[rewards] ${fees} fee fills · ${queued} payouts queued · ${sent} sent (${executor.name})`);
+    const { queued, sent } = config.rewards.enabled && executor ? await payOut(executor) : { queued: 0, sent: 0 };
+    if (fees || queued || sent) console.log(`[rewards] ${fees} fee fills · ${queued} payouts queued · ${sent} sent (${executor?.name ?? "referrals-only"})`);
   } catch (err) {
     tickError = (err as Error).message;
     console.error("[rewards] failed:", tickError);
@@ -187,12 +228,20 @@ async function runTick(executor: RewardsExecutor) {
 
 let timer: NodeJS.Timeout | null = null;
 export async function startRewards() {
-  executor = makeExecutor(config.rewards.executor);
-  const flagged = (await pool.query<{ batches: number; payouts: number }>(FLAG_INTERRUPTED_SQL)).rows[0];
-  if (flagged.batches || flagged.payouts) {
-    console.error(`[rewards] ${flagged.batches} batches / ${flagged.payouts} payouts were interrupted — marked needs_review`);
+  executor = config.rewards.enabled ? makeExecutor(config.rewards.executor) : null;
+  if (config.rewards.enabled) {
+    const flagged = (await pool.query<{ batches: number; payouts: number }>(FLAG_INTERRUPTED_SQL)).rows[0];
+    if (flagged.batches || flagged.payouts) {
+      console.error(`[rewards] ${flagged.batches} batches / ${flagged.payouts} payouts were interrupted — marked needs_review`);
+    }
+    console.log(`[rewards] executor=${executor!.name} · threshold $${config.rewards.hoodThresholdUsd} · batch at $${config.rewards.minBatchUsd} or ${config.rewards.maxWaitMs / 3_600_000}h`);
   }
-  console.log(`[rewards] executor=${executor.name} · threshold $${config.rewards.hoodThresholdUsd} · batch at $${config.rewards.minBatchUsd} or ${config.rewards.maxWaitMs / 3_600_000}h`);
+  referralsOn = config.referrals.enabled && (await referralSchemaReady());
+  if (referralsOn) console.log("[referrals] Hyperliquid volume accounting enabled");
+  if (!config.rewards.enabled && !referralsOn) {
+    console.warn("[rewards] nothing to run (rewards off, referrals unavailable) — loop not started");
+    return;
+  }
   timer = setInterval(tick, config.rewards.intervalMs);
   tick();
 }
