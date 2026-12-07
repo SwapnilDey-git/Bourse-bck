@@ -1,68 +1,51 @@
-// Loop 7 · Buyback sweep — once a day, moves the 40% buyback share of spot
-// fees from the Treasury wallet to the Buybacks wallet (migration 0011).
+// Loop 7 · Fee split — once a day, calls split(USDG) on the BourseFeeSplitter
+// contract (contracts/), which sends the spot fees it has collected 40% to the
+// Buybacks wallet and the rest to Treasury. Logged in fee_split (migration 0011).
 //
-// Spot fees reach Treasury whole (bourse-app lib/trading/spot.ts) and
-// trade_fee records each one's buyback share. Every SWEEP_CHECK_MS the loop
-// checks whether SWEEP_EVERY_MS has passed since the last sweep; if so, and
-// at least SWEEP_MIN_USD is owed, it sends all of it in one USDG transfer.
-// The 24h clock comes from the table, so a restart neither skips nor repeats
-// a day.
+// Every SWEEP_CHECK_MS the loop checks whether SWEEP_EVERY_MS has passed since
+// its last split; if so, and the contract holds at least SWEEP_MIN_USD, it
+// calls split. The 24h clock comes from fee_split, so a restart neither skips
+// nor repeats a day. A failed or uncertain call is simply tried again at the
+// next check: split only ever sends what the contract holds, so nothing can be
+// paid twice.
 //
-// Perps fees aren't swept: Hyperliquid pays them to the builder wallet, not
-// Treasury.
+// Perps fees aren't covered: Hyperliquid pays them to the builder wallet.
 //
-// Off unless SWEEP_ENABLED=1; SWEEP_EXECUTOR defaults to 'dryrun', which
-// records the sweep and sends nothing.
+// Off unless SWEEP_ENABLED=1; SWEEP_EXECUTOR defaults to 'dryrun'.
 
 import { config } from "../config";
 import { pool } from "../db";
 import { reportTick } from "../health";
 import { toUnits, fromUnits, USD_DP } from "../core";
-import { makeSweepExecutor, NotSentError, type SweepExecutor } from "../sweep/executor";
+import { makeSplitExecutor, NotSentError, type SplitExecutor } from "../sweep/executor";
 
-const OWED_SQL = `
-  SELECT
-    COALESCE((SELECT SUM(buyback_usd) FROM trade_fee WHERE venue = 'robinhood_chain'), 0)
-      - COALESCE((SELECT SUM(usd_amount) FROM buyback_sweep WHERE executor IN ($1, 'manual')), 0) AS owed,
-    (SELECT MAX(created_at) FROM buyback_sweep WHERE executor = $1) AS last_at,
-    (SELECT id FROM buyback_sweep WHERE status IN ('sending', 'needs_review') LIMIT 1) AS unsettled`;
-
-async function sweepOnce(ex: SweepExecutor): Promise<string | null> {
+async function splitOnce(ex: SplitExecutor): Promise<string | null> {
   const s = config.sweep;
-  const q = (await pool.query<{ owed: string; last_at: Date | null; unsettled: string | null }>(OWED_SQL, [ex.name])).rows[0];
-  if (q.unsettled) {
-    console.error(`[sweep] sweep ${q.unsettled} is unsettled — check the chain and settle it by hand; nothing more is sent until then`);
-    return null;
-  }
-  if (q.last_at && Date.now() - q.last_at.getTime() < s.everyMs) return null;
-  const owed = toUnits(q.owed, USD_DP);
-  if (owed < toUnits(s.minUsd, USD_DP)) return null;
+  const last = (await pool.query<{ at: Date | null }>(
+    `SELECT MAX(split_at) AS at FROM fee_split WHERE executor = $1`, [ex.name],
+  )).rows[0].at;
+  if (last && Date.now() - last.getTime() < s.everyMs) return null;
+  const held = await ex.pending();
+  if (held < toUnits(s.minUsd, USD_DP)) return null;
 
-  // Recorded before the transfer, so a crash mid-send can't send it again.
-  const row = (await pool.query<{ id: string }>(
-    `INSERT INTO buyback_sweep (usd_amount, from_address, to_address, executor, status)
-     VALUES ($1, $2, $3, $4, 'sending') RETURNING id`,
-    [fromUnits(owed, USD_DP), s.treasury.toLowerCase(), s.buybacks.toLowerCase(), ex.name],
-  )).rows[0];
-
+  let r;
   try {
-    const tx = await ex.send(owed);
-    await pool.query(`UPDATE buyback_sweep SET status = 'sent', tx_hash = $2, sent_at = now() WHERE id = $1`, [row.id, tx]);
-    return `${fromUnits(owed, USD_DP)} USDG → ${s.buybacks} (${tx})`;
+    r = await ex.split();
   } catch (err) {
     const msg = (err as Error).message.slice(0, 500);
-    if (err instanceof NotSentError) {
-      await pool.query(`DELETE FROM buyback_sweep WHERE id = $1`, [row.id]);
-      console.warn(`[sweep] not sent, will retry next check: ${msg}`);
-    } else {
-      await pool.query(`UPDATE buyback_sweep SET status = 'needs_review', error = $2 WHERE id = $1`, [row.id, msg]);
-      console.error(`[sweep] sweep ${row.id} outcome unknown — needs review: ${msg}`);
-    }
+    if (err instanceof NotSentError) console.warn(`[sweep] split not sent, trying again next check: ${msg}`);
+    else console.error(`[sweep] split may or may not have gone through (safe to retry; check the splitter on Blockscout): ${msg}`);
     return null;
   }
+  await pool.query(
+    `INSERT INTO fee_split (splitter, token, buyback_usd, treasury_usd, executor, tx_hash)
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tx_hash) DO NOTHING`,
+    [s.splitter!.toLowerCase(), s.usdg.toLowerCase(), fromUnits(r.toBuybacks, USD_DP), fromUnits(r.toTreasury, USD_DP), ex.name, r.txHash],
+  );
+  return `$${fromUnits(r.toBuybacks, USD_DP)} to Buybacks, $${fromUnits(r.toTreasury, USD_DP)} to Treasury (${r.txHash})`;
 }
 
-let executor: SweepExecutor | null = null;
+let executor: SplitExecutor | null = null;
 let running: Promise<void> | null = null;
 let timer: NodeJS.Timeout | null = null;
 
@@ -72,8 +55,8 @@ function tick() {
   running = (async () => {
     let tickError: string | undefined;
     try {
-      const done = await sweepOnce(ex);
-      if (done) console.log(`[sweep] swept ${done} (${ex.name})`);
+      const done = await splitOnce(ex);
+      if (done) console.log(`[sweep] split ${done} (${ex.name})`);
     } catch (err) {
       tickError = (err as Error).message;
       console.error("[sweep] failed:", tickError);
@@ -84,12 +67,14 @@ function tick() {
 }
 
 export async function startSweep() {
-  executor = makeSweepExecutor(config.sweep.executor);
-  // A row still 'sending' at startup was cut off mid-transfer.
-  const cut = await pool.query(`UPDATE buyback_sweep SET status = 'needs_review', error = 'interrupted mid-send' WHERE status = 'sending'`);
-  if (cut.rowCount) console.error(`[sweep] an interrupted sweep was marked needs_review`);
   const s = config.sweep;
-  console.log(`[sweep] executor=${executor.name} · ${s.treasury} → ${s.buybacks} · every ${s.everyMs / 3_600_000}h, min $${s.minUsd}`);
+  if (!s.splitter) {
+    console.warn("[sweep] SWEEP_ENABLED=1 but SPLITTER_ADDRESS is not set — deploy contracts/BourseFeeSplitter first; fee split stays off");
+    return;
+  }
+  executor = makeSplitExecutor(s.executor);
+  const d = await executor.destinations();
+  console.log(`[sweep] executor=${executor.name} · splitter ${s.splitter} → buybacks ${d.buybacks}, treasury ${d.treasury} · every ${s.everyMs / 3_600_000}h, min $${s.minUsd}`);
   timer = setInterval(tick, s.checkMs);
   tick();
 }

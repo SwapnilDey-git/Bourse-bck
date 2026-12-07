@@ -91,23 +91,23 @@ execution, including fills that carry no builder fee. The Cloudflare worker
 does not have this trade-accounting loop. Render and DigitalOcean specs enable
 it; on Railway, add `REFERRALS_ENABLED=1` in the service variables.
 
-## Buyback sweep (off by default)
+## Fee split (off by default)
 
-`loops/sweep.ts` moves the 40% buyback share of spot fees from the Treasury wallet to the
-Buybacks wallet once a day, in USDG on Robinhood Chain (migration 0011, table `buyback_sweep`).
-Owed = all `trade_fee.buyback_usd` on `robinhood_chain` minus what earlier sweeps moved. Perps
-fees aren't swept: Hyperliquid pays them to the builder wallet, not Treasury.
+Spot fees go to the `BourseFeeSplitter` contract (`../contracts/`, deployed by hand) instead of a
+wallet. `loops/sweep.ts` calls its `split(USDG)` once a day, which sends everything it holds 40%
+to the Buybacks wallet and the rest to Treasury; both addresses are fixed in the contract. Each
+split is logged in `fee_split` (migration 0011). Perps fees aren't covered: Hyperliquid pays them
+to the builder wallet.
 
-- `SWEEP_ENABLED=1` turns it on (also under `WORKER_LOOPS=rewards`). Apply migration 0011 first.
-- `SWEEP_EXECUTOR=dryrun` (default) records the sweep and sends nothing. `robinhood_chain` signs
-  from Treasury through Turnkey (`TURNKEY_PUBLIC_KEY`/`TURNKEY_PRIVATE_KEY`), so Treasury must be
-  a Turnkey wallet account in Bourse's organization, and needs a little ETH for gas.
-- `TREASURY_WALLET_ADDRESS`, `BUYBACK_WALLET_ADDRESS` default to the decided wallets;
-  `SWEEP_EVERY_MS` (24h), `SWEEP_CHECK_MS` (1h), `SWEEP_MIN_USD` ($1).
-- Anything already moved by hand: insert a `buyback_sweep` row with `executor='manual'`,
-  `status='sent'` so it isn't swept again.
-- A sweep interrupted mid-send becomes `needs_review`, and nothing more is sent until it's
-  settled by hand (check the chain, then set it `sent` or delete it).
+- `SWEEP_ENABLED=1` turns it on (also under `WORKER_LOOPS=rewards`); apply migration 0011 first.
+  Without `SPLITTER_ADDRESS` it logs a warning and stays off.
+- `SWEEP_EXECUTOR=dryrun` (default) reads the contract's balance and logs what a split would
+  send; nothing moves. `robinhood_chain` sends the call from `SWEEP_CALLER_PRIVATE_KEY`, a plain
+  gas-only wallet with a few dollars of ETH on Robinhood Chain (about half a cent a split). That
+  key can only trigger a split, never send money anywhere else.
+- `SWEEP_EVERY_MS` (24h), `SWEEP_CHECK_MS` (1h), `SWEEP_MIN_USD` ($1).
+- A failed or uncertain call is simply retried at the next check: `split` only sends what the
+  contract holds, so nothing can be paid twice. Anyone can also call it by hand from Blockscout.
 
 ## Schema migrations
 

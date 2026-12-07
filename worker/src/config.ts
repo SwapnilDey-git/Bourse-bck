@@ -143,18 +143,20 @@ export const config = {
     },
   },
 
-  // Buyback sweep (loops/sweep.ts, migration 0011). Off unless SWEEP_ENABLED=1.
-  // Once a day, moves the 40% buyback share of spot fees from the Treasury
-  // wallet to the Buybacks wallet in USDG. 'dryrun' (default) records and
-  // sends nothing; 'robinhood_chain' signs from Treasury through Turnkey.
+  // Fee split (loops/sweep.ts, migration 0011, contracts/BourseFeeSplitter).
+  // Off unless SWEEP_ENABLED=1. Spot fees go to the splitter contract; once a
+  // day the worker calls its split(USDG), which sends 40% to Buybacks and the
+  // rest to Treasury (both fixed in the contract). 'dryrun' (default) reads
+  // the splitter's balance and records what a split would send; 'robinhood_chain'
+  // sends the call from a plain gas wallet (SWEEP_CALLER_PRIVATE_KEY), which can
+  // only trigger the split, never redirect money.
   sweep: {
     enabled: process.env.SWEEP_ENABLED === "1",
     executor: process.env.SWEEP_EXECUTOR ?? "dryrun",
     everyMs: num("SWEEP_EVERY_MS", 86_400_000),
     checkMs: num("SWEEP_CHECK_MS", 3_600_000),
     minUsd: num("SWEEP_MIN_USD", 1),
-    treasury: addr("TREASURY_WALLET_ADDRESS", "0x5c0fFD44632a3e0da485A954762843A0BE00760d"),
-    buybacks: addr("BUYBACK_WALLET_ADDRESS", "0x8F511Ea992E10EDEad54E1067F2c89Fd59Da9224"),
+    splitter: process.env.SPLITTER_ADDRESS?.trim() ? addr("SPLITTER_ADDRESS", "0x0000000000000000000000000000000000000000") : null,
     usdg: addr("USDG_TOKEN", "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168"),
   },
 };
