@@ -10,7 +10,7 @@
 //      server stays off unless an operator opts in and wires a platform
 //      health check to it.
 
-type LoopName = "discover" | "sync" | "derive" | "fresh" | "retain" | "rewards";
+type LoopName = "discover" | "sync" | "derive" | "fresh" | "retain" | "rewards" | "sweep";
 
 type LoopStatus = { lastTickAt: number; lastError: string | null; intervalMs: number };
 
@@ -21,6 +21,7 @@ const status: Record<LoopName, LoopStatus> = {
   fresh: { lastTickAt: 0, lastError: null, intervalMs: 0 },
   retain: { lastTickAt: 0, lastError: null, intervalMs: 0 },
   rewards: { lastTickAt: 0, lastError: null, intervalMs: 0 },
+  sweep: { lastTickAt: 0, lastError: null, intervalMs: 0 },
 };
 
 export function reportTick(loop: LoopName, intervalMs: number, error?: string): void {

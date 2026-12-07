@@ -91,6 +91,24 @@ execution, including fills that carry no builder fee. The Cloudflare worker
 does not have this trade-accounting loop. Render and DigitalOcean specs enable
 it; on Railway, add `REFERRALS_ENABLED=1` in the service variables.
 
+## Buyback sweep (off by default)
+
+`loops/sweep.ts` moves the 40% buyback share of spot fees from the Treasury wallet to the
+Buybacks wallet once a day, in USDG on Robinhood Chain (migration 0011, table `buyback_sweep`).
+Owed = all `trade_fee.buyback_usd` on `robinhood_chain` minus what earlier sweeps moved. Perps
+fees aren't swept: Hyperliquid pays them to the builder wallet, not Treasury.
+
+- `SWEEP_ENABLED=1` turns it on (also under `WORKER_LOOPS=rewards`). Apply migration 0011 first.
+- `SWEEP_EXECUTOR=dryrun` (default) records the sweep and sends nothing. `robinhood_chain` signs
+  from Treasury through Turnkey (`TURNKEY_PUBLIC_KEY`/`TURNKEY_PRIVATE_KEY`), so Treasury must be
+  a Turnkey wallet account in Bourse's organization, and needs a little ETH for gas.
+- `TREASURY_WALLET_ADDRESS`, `BUYBACK_WALLET_ADDRESS` default to the decided wallets;
+  `SWEEP_EVERY_MS` (24h), `SWEEP_CHECK_MS` (1h), `SWEEP_MIN_USD` ($1).
+- Anything already moved by hand: insert a `buyback_sweep` row with `executor='manual'`,
+  `status='sent'` so it isn't swept again.
+- A sweep interrupted mid-send becomes `needs_review`, and nothing more is sent until it's
+  settled by hand (check the chain, then set it `sent` or delete it).
+
 ## Schema migrations
 
 `db/schema.sql` (idempotent — `CREATE TABLE IF NOT EXISTS` throughout) is still applied by hand

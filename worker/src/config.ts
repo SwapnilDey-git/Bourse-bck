@@ -8,6 +8,15 @@ function num(name: string, dflt: number): number {
   return Number.isFinite(n) ? n : dflt;
 }
 
+// An address from env, or the default. A malformed value fails at startup
+// rather than sending money somewhere unintended.
+function addr(name: string, dflt: `0x${string}`): `0x${string}` {
+  const v = process.env[name]?.trim();
+  if (!v) return dflt;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(v)) throw new Error(`${name} is not an address: ${JSON.stringify(v)}`);
+  return v as `0x${string}`;
+}
+
 export const config = {
   // Prefer the DIRECT (unpooled) URL for the always-on worker: it's a long-lived
   // pg pool doing single-statement writes, where PgBouncer transaction-mode pooling
@@ -132,6 +141,21 @@ export const config = {
       rpcUrl: process.env.ROBINHOOD_RPC_URL?.trim() || "https://rpc.mainnet.chain.robinhood.com",
       turnkeyOrgId: process.env.TURNKEY_ORGANIZATION_ID?.trim() || "49863520-67a0-430a-bf32-b1bff1e076d0", // same parent org as bourse-app
     },
+  },
+
+  // Buyback sweep (loops/sweep.ts, migration 0011). Off unless SWEEP_ENABLED=1.
+  // Once a day, moves the 40% buyback share of spot fees from the Treasury
+  // wallet to the Buybacks wallet in USDG. 'dryrun' (default) records and
+  // sends nothing; 'robinhood_chain' signs from Treasury through Turnkey.
+  sweep: {
+    enabled: process.env.SWEEP_ENABLED === "1",
+    executor: process.env.SWEEP_EXECUTOR ?? "dryrun",
+    everyMs: num("SWEEP_EVERY_MS", 86_400_000),
+    checkMs: num("SWEEP_CHECK_MS", 3_600_000),
+    minUsd: num("SWEEP_MIN_USD", 1),
+    treasury: addr("TREASURY_WALLET_ADDRESS", "0x5c0fFD44632a3e0da485A954762843A0BE00760d"),
+    buybacks: addr("BUYBACK_WALLET_ADDRESS", "0x8F511Ea992E10EDEad54E1067F2c89Fd59Da9224"),
+    usdg: addr("USDG_TOKEN", "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168"),
   },
 };
 

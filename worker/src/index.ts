@@ -14,6 +14,7 @@ import { startDerive, stopDerive } from "./loops/derive";
 import { startFresh, stopFresh } from "./loops/fresh";
 import { startRetain, stopRetain } from "./loops/retain";
 import { startRewards, stopRewards } from "./loops/rewards";
+import { startSweep, stopSweep } from "./loops/sweep";
 import { startHeartbeatLog, stopHeartbeatLog, startHealthServer, stopHealthServer } from "./health";
 
 async function main() {
@@ -31,12 +32,13 @@ async function main() {
   }
 
   if (config.rewardsOnly) {
-    if (!config.rewards.enabled && !config.referrals.enabled) {
-      console.error("FATAL: WORKER_LOOPS=rewards needs REWARDS_ENABLED=1 or REFERRALS_ENABLED=1 — there'd be nothing to run.");
+    if (!config.rewards.enabled && !config.referrals.enabled && !config.sweep.enabled) {
+      console.error("FATAL: WORKER_LOOPS=rewards needs REWARDS_ENABLED=1, REFERRALS_ENABLED=1 or SWEEP_ENABLED=1 — there'd be nothing to run.");
       process.exit(1);
     }
-    console.log(`[worker] trade accounting only · rewards=${config.rewards.enabled} · referrals=${config.referrals.enabled} · ${process.env.HL_INFO_URL?.trim() || "mainnet"}`);
-    await startRewards();
+    console.log(`[worker] trade accounting only · rewards=${config.rewards.enabled} · referrals=${config.referrals.enabled} · sweep=${config.sweep.enabled} · ${process.env.HL_INFO_URL?.trim() || "mainnet"}`);
+    if (config.rewards.enabled || config.referrals.enabled) await startRewards();
+    if (config.sweep.enabled) await startSweep();
     startHeartbeatLog();
     if (config.healthPort) startHealthServer(config.healthPort);
     return;
@@ -49,15 +51,17 @@ async function main() {
   startFresh();
   startRetain();
   if (config.rewards.enabled || config.referrals.enabled) await startRewards();
+  if (config.sweep.enabled) await startSweep();
   startHeartbeatLog();
   if (config.healthPort) startHealthServer(config.healthPort);
-  console.log(`[worker] all ${config.rewards.enabled || config.referrals.enabled ? "six" : "five"} loops running`);
+  console.log(`[worker] ingestion loops running · rewards=${config.rewards.enabled || config.referrals.enabled} · sweep=${config.sweep.enabled}`);
 }
 
 async function shutdown(sig: string) {
   console.log(`[worker] ${sig} — draining`);
   stopHealthServer();
   stopHeartbeatLog();
+  await stopSweep();
   await stopRewards();
   stopRetain();
   stopFresh();
