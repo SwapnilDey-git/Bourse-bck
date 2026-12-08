@@ -239,15 +239,34 @@ RETURNING (xmax = 0) AS inserted`;
 //   3. everyone else
 // A wallet re-dirtied by trading again goes to the back of its class, so a
 // constant trader can't hold the front.
+//
+// Reserved slots: a third of every batch goes to never-indexed wallets first,
+// most recently seen first. Without it, class 0 never empties (≈1,500 hyperactive
+// leaderboard wallets re-dirty faster than ~30/min can sync them), so class 1
+// starved: by 2026-12-08 production had 144k wallets never synced, the oldest
+// waiting since 10-18, and zero fresh wallets, since a wallet's age is only
+// known once its fills are indexed. Newest-seen first because a wallet seen
+// today is the likeliest to be under 30 days old; older backlog still drains
+// through class 1 whenever the leaderboard leaves room. Same budget, same batch
+// size; the leaderboard just gets two thirds of it instead of all.
 export const CLAIM_SYNC_BATCH_SQL = `
 WITH lb AS (
   (SELECT address FROM wallet_metrics ORDER BY realized_pnl DESC LIMIT 500)
   UNION (SELECT address FROM wallet_metrics ORDER BY trade_count DESC LIMIT 500)
   UNION (SELECT address FROM wallet_metrics WHERE qualifies_winrate ORDER BY win_rate DESC LIMIT 500)
-), due AS (
+), newbies AS (
+  SELECT w.address FROM wallet w
+  WHERE w.last_indexed_at IS NULL AND w.last_trade_seen_at IS NOT NULL
+    AND (w.claimed_until IS NULL OR w.claimed_until <= now())
+    AND (w.next_attempt_at IS NULL OR w.next_attempt_at <= now())
+  ORDER BY w.last_trade_seen_at DESC
+  LIMIT ceil($1::int / 3.0)::int
+  FOR UPDATE OF w SKIP LOCKED
+), rest AS (
   SELECT w.address FROM wallet w
   WHERE (w.claimed_until IS NULL OR w.claimed_until <= now())
     AND (w.next_attempt_at IS NULL OR w.next_attempt_at <= now())
+    AND w.address NOT IN (SELECT address FROM newbies)
   ORDER BY CASE
              WHEN NOT COALESCE(w.last_trade_seen_at > COALESCE(w.last_synced_at, '-infinity'), false) THEN 4
              WHEN w.address IN (SELECT address FROM lb) THEN 0
@@ -257,8 +276,10 @@ WITH lb AS (
            END,
            CASE WHEN w.last_trade_seen_at > COALESCE(w.last_synced_at, '-infinity') THEN w.last_trade_seen_at END ASC,
            w.last_synced_at ASC NULLS FIRST
-  LIMIT $1
+  LIMIT $1::int - (SELECT count(*) FROM newbies)
   FOR UPDATE OF w SKIP LOCKED
+), due AS (
+  SELECT address FROM newbies UNION ALL SELECT address FROM rest
 )
 UPDATE wallet SET claimed_until = now() + ($2 || ' milliseconds')::interval, last_synced_at = now()
 FROM due WHERE wallet.address = due.address
